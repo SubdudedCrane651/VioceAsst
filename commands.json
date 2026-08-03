@@ -79,5 +79,9 @@
   "open vscode": {
     "action": "run",
     "target": "\"C:\\Users\\Richard\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe\""
+  },
+   "open quicken": {
+    "action": "run",
+    "target": "\"C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Quicken\\Quicken.exe\""
   }
 }
