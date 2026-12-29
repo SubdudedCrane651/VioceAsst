@@ -29,6 +29,7 @@ COMMAND_SECONDS = 5
 TALK_SECONDS = 4
 OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
 OLLAMA_MODEL = "qwen2.5:7b"
+#OLLAMA_MODEL = "llama3"
 OLLAMA_TIMEOUT = 25
 MIN_FILE_SCORE = 0.62
 
@@ -41,6 +42,7 @@ FILE_TYPES = {
     "video": {".mp4", ".avi", ".mov", ".mkv", ".wmv"},
     "audio": {".mp3", ".wav", ".flac", ".m4a", ".wma"},
     "text": {".txt", ".csv", ".json", ".xml"},
+    "shortcut": {".exe",".lnk",".bat",".ps1"},
 }
 ALIASES = {
     "excel": "excel", "spreadsheet": "excel", "spreadsheets": "excel",
@@ -50,7 +52,8 @@ ALIASES = {
     "photo": "image", "photos": "image", "picture": "image",
     "pictures": "image", "image": "image", "images": "image",
     "video": "video", "videos": "video", "movie": "video",
-    "music": "audio", "song": "audio", "audio": "audio", "text": "text"
+    "music": "audio", "song": "audio", "audio": "audio", "text": "text",
+    "shortcut": "shortcut"
 }
 STOPWORDS = {
     "open", "find", "search", "locate", "show", "get", "launch", "start",
