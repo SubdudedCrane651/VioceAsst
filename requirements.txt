@@ -1,5 +1,4 @@
-sounddevice
-vosk
-numpy
 PyQt6
-winsound
+vosk
+sounddevice
+numpy
