@@ -176,6 +176,13 @@ Rules:
 - "open the file two thousand twenty six" means open_file with keywords "2026".
 - "latest" or "newest" means sort newest.
 - Do not execute anything. Never output code or commentary.
+- Convert spoken "plus" into "+" when it is part of a filename.
+- Convert spoken "minus" into "-" when it is part of a filename.
+- Convert "C plus plus" into "C++".
+- Preserve mathematical symbols in filenames.
+- Recognize Windows shortcuts (.lnk and .url).
+- When the user says "shortcut", set file_type to "shortcut".
+- Do not invent filenames or executable paths.
 Examples:
 "open the file two thousand twenty six" -> {"intent":"open_file","keywords":"2026","file_type":null,"sort":"best_match"}
 "open equinox electricity twenty twenty six in excel" -> {"intent":"open_file","keywords":"equinox electricity 2026","file_type":"excel","sort":"best_match"}
