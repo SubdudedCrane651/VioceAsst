@@ -42,7 +42,7 @@ FILE_TYPES = {
     "video": {".mp4", ".avi", ".mov", ".mkv", ".wmv"},
     "audio": {".mp3", ".wav", ".flac", ".m4a", ".wma"},
     "text": {".txt", ".csv", ".json", ".xml"},
-    "shortcut": {".exe",".lnk",".bat",".ps1"},
+    "shortcut": {".lnk", ".url"},
 }
 ALIASES = {
     "excel": "excel", "spreadsheet": "excel", "spreadsheets": "excel",
@@ -53,7 +53,7 @@ ALIASES = {
     "pictures": "image", "image": "image", "images": "image",
     "video": "video", "videos": "video", "movie": "video",
     "music": "audio", "song": "audio", "audio": "audio", "text": "text",
-    "shortcut": "shortcut"
+    "shortcut": "shortcut","shortcuts": "shortcut","link": "shortcut","links": "shortcut",
 }
 STOPWORDS = {
     "open", "find", "search", "locate", "show", "get", "launch", "start",
@@ -239,9 +239,43 @@ def interpret_fallback(text):
     return {"intent": "open_file" if keywords else "unknown",
             "keywords": keywords, "file_type": file_type, "sort": sort}
 
+def normalize_symbols(text):
+    """
+    Convert spoken mathematical symbols into characters.
+    """
+
+    text = text.lower()
+
+    replacements = {
+        "plus": "+",
+        "minus": "-",
+        "positive": "+",
+        "negative": "-"
+    }
+
+    for word, symbol in replacements.items():
+        text = re.sub(
+            rf"\b{word}\b",
+            symbol,
+            text,
+            flags=re.IGNORECASE
+        )
+
+    return text
+
 # ---------------- FILE SEARCH ----------------
 def normalize_name(text):
-    return re.sub(r"\s+", " ", re.sub(r"[_\-.]+", " ", text.lower())).strip()
+
+    text = normalize_symbols(text)
+
+    text = text.lower().strip()
+
+    # Preserve + and - instead of removing them
+    text = re.sub(r"[_\.]+", " ", text)
+
+    text = re.sub(r"\s+", " ", text)
+
+    return text
 
 def file_score(query, stem):
     query, stem = normalize_name(query), normalize_name(stem)
@@ -266,8 +300,11 @@ def find_files(keywords, file_type=None, sort="best_match"):
     if not keywords:
         return []
 
-    extensions = FILE_TYPES.get(file_type.lower()) if file_type else None
-
+    extensions = (
+    FILE_TYPES.get(file_type.lower())
+    if file_type
+    else None
+)
     matches = []
     seen = set()
 
