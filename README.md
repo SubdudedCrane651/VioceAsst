@@ -9,3 +9,11 @@ Unzip it to:
 
 Code
 C:\models\vosk-model-en-us-0.22
+
+As for the AI
+
+install ollama
+
+ollama serve
+ollama pull qwen2.5:7b
+ollama list

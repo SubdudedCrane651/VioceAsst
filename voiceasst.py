@@ -1,951 +1,539 @@
 import sys
-import json
 import os
-import threading
-import subprocess
-import difflib
-import winsound
 import re
+import json
 import time
-import queue
+import threading
+import difflib
+import subprocess
+import urllib.request
+import urllib.error
+import winsound
 from pathlib import Path
 
 import numpy as np
 import sounddevice as sd
 from vosk import Model, KaldiRecognizer
+from PyQt6.QtWidgets import QApplication, QWidget, QVBoxLayout, QPushButton, QLabel
+from PyQt6.QtCore import Qt, QObject, pyqtSignal
 
-from PyQt6.QtWidgets import (
-    QApplication,
-    QWidget,
-    QVBoxLayout,
-    QPushButton,
-    QLabel
-)
-from PyQt6.QtCore import Qt, pyqtSignal, QObject
-
-
-# ============================================================
-# CONFIGURATION
-# ============================================================
-
+# ---------------- CONFIG ----------------
 BASE_DIR = Path(__file__).resolve().parent
-
 VOSK_MODEL_PATH = r"C:\models\vosk-model-en-us-0.22"
-
-SAMPLE_RATE = 16000
-BLOCKSIZE = 4000
-
 COMMANDS_FILE = BASE_DIR / "commands.json"
 DIRECTORIES_FILE = BASE_DIR / "directory.json"
-
+SAMPLE_RATE = 16000
+BLOCKSIZE = 4000
 WAKEWORD = "computer"
-
-COMMAND_DURATION = 5.0
-TALK_DURATION = 4.0
-
-# Minimum confidence for opening a file automatically
+COMMAND_SECONDS = 5
+TALK_SECONDS = 4
+OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
+OLLAMA_MODEL = "qwen2.5:7b"
+OLLAMA_TIMEOUT = 25
 MIN_FILE_SCORE = 0.62
 
-# Maximum results to display when a search is ambiguous
-MAX_RESULTS = 5
-
-
-# ============================================================
-# FILE TYPE DEFINITIONS
-# ============================================================
-
 FILE_TYPES = {
-    "excel": {
-        ".xls", ".xlsx", ".xlsm", ".xlsb", ".xltx", ".xltm"
-    },
-    "word": {
-        ".doc", ".docx", ".docm", ".rtf"
-    },
-    "powerpoint": {
-        ".ppt", ".pptx", ".pptm", ".pps", ".ppsx"
-    },
-    "pdf": {
-        ".pdf"
-    },
-    "image": {
-        ".jpg", ".jpeg", ".png", ".gif",
-        ".bmp", ".webp", ".tiff"
-    },
-    "video": {
-        ".mp4", ".avi", ".mov", ".mkv", ".wmv"
-    },
-    "audio": {
-        ".mp3", ".wav", ".flac", ".m4a", ".wma"
-    },
-    "text": {
-        ".txt", ".csv", ".json", ".xml"
-    },
-    "program": {
-            ".ink", ".bat", ".ps1",".exe"
-        }
+    "excel": {".xls", ".xlsx", ".xlsm", ".xlsb", ".xltx", ".xltm"},
+    "word": {".doc", ".docx", ".docm", ".rtf"},
+    "powerpoint": {".ppt", ".pptx", ".pptm", ".pps", ".ppsx"},
+    "pdf": {".pdf"},
+    "image": {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".tiff"},
+    "video": {".mp4", ".avi", ".mov", ".mkv", ".wmv"},
+    "audio": {".mp3", ".wav", ".flac", ".m4a", ".wma"},
+    "text": {".txt", ".csv", ".json", ".xml"},
+}
+ALIASES = {
+    "excel": "excel", "spreadsheet": "excel", "spreadsheets": "excel",
+    "workbook": "excel", "workbooks": "excel", "word": "word",
+    "document": "word", "documents": "word", "powerpoint": "powerpoint",
+    "presentation": "powerpoint", "pdf": "pdf", "pdfs": "pdf",
+    "photo": "image", "photos": "image", "picture": "image",
+    "pictures": "image", "image": "image", "images": "image",
+    "video": "video", "videos": "video", "movie": "video",
+    "music": "audio", "song": "audio", "audio": "audio", "text": "text"
+}
+STOPWORDS = {
+    "open", "find", "search", "locate", "show", "get", "launch", "start",
+    "the", "a", "an", "my", "me", "file", "files", "folder", "called",
+    "named", "containing", "about", "for", "of", "that", "this", "please",
+    "computer", "could", "you", "would", "like", "to", "look", "up",
+    "in", "with", "from", "latest", "newest", "recent", "last",
+    "oldest", "earliest"
 }
 
-
-# ============================================================
-# LOAD CONFIGURATION
-# ============================================================
-
-def load_directories():
+def load_json(path, default):
     try:
-        with open(DIRECTORIES_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-
-        directories = []
-
-        for directory in data.get("directories", []):
-            directory = os.path.expandvars(
-                os.path.expanduser(directory)
-            )
-
-            directory = os.path.normpath(directory)
-
-            if os.path.isdir(directory):
-                directories.append(directory)
-            else:
-                print(f"Directory unavailable: {directory}")
-
-        return list(dict.fromkeys(directories))
-
-    except Exception as e:
-        print(f"Directory configuration error: {e}")
-        return []
-
-
-def load_commands():
-    try:
-        with open(COMMANDS_FILE, "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8") as f:
             return json.load(f)
+    except (OSError, ValueError) as exc:
+        print(f"Could not read {path}: {exc}")
+        return default
 
-    except Exception as e:
-        print(f"Commands configuration error: {e}")
-        return {}
-
-
-SEARCH_DIRS = load_directories()
-commands = load_commands()
+commands = load_json(COMMANDS_FILE, {})
+if not isinstance(commands, dict):
+    commands = {}
+raw_dirs = load_json(DIRECTORIES_FILE, {"directories": []})
+if not isinstance(raw_dirs, dict):
+    raw_dirs = {"directories": []}
+SEARCH_DIRS = []
+for directory in raw_dirs.get("directories", []):
+    if not isinstance(directory, str):
+        continue
+    directory = os.path.normpath(os.path.expandvars(os.path.expanduser(directory)))
+    if os.path.isdir(directory) and directory not in SEARCH_DIRS:
+        SEARCH_DIRS.append(directory)
+    elif not os.path.isdir(directory):
+        print("Directory unavailable:", directory)
 
 print("Loading Vosk model...")
 vosk_model = Model(VOSK_MODEL_PATH)
-print("Voice model ready.")
+print("Ready. Searching these directories:", SEARCH_DIRS)
 
-
-# ============================================================
-# AUDIO PROCESSING
-# ============================================================
-
-def noise_suppress(audio_bytes, threshold=200):
-    data = np.frombuffer(audio_bytes, dtype=np.int16).copy()
-
-    data[np.abs(data.astype(np.int32)) < threshold] = 0
-
-    return data.tobytes()
-
-
-def apply_agc(audio_bytes):
-    data = np.frombuffer(audio_bytes, dtype=np.int16)
-
-    if data.size == 0:
-        return audio_bytes
-
-    samples = data.astype(np.float32)
-
-    peak = np.max(np.abs(samples))
-
-    if peak < 1:
-        return audio_bytes
-
-    gain = min(1.5, 20000.0 / peak)
-
-    samples = np.clip(
-        samples * gain,
-        -32767,
-        32767
-    )
-
-    return samples.astype(np.int16).tobytes()
-
-
+# ---------------- AUDIO ----------------
 def process_audio(audio_bytes):
-    return apply_agc(noise_suppress(audio_bytes))
+    samples = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32)
+    if not len(samples):
+        return audio_bytes
+    samples[np.abs(samples) < 200] = 0
+    peak = float(np.max(np.abs(samples)))
+    if peak > 0:
+        samples *= min(1.5, 20000.0 / peak)
+    return np.clip(samples, -32767, 32767).astype(np.int16).tobytes()
 
+def recognize_audio(audio_bytes):
+    recognizer = KaldiRecognizer(vosk_model, SAMPLE_RATE)
+    recognizer.AcceptWaveform(process_audio(audio_bytes))
+    return json.loads(recognizer.FinalResult()).get("text", "").strip().lower()
 
-# ============================================================
-# NATURAL LANGUAGE INTERPRETER
-# ============================================================
+# ---------------- OFFLINE SPOKEN-YEAR FALLBACK ----------------
+ONES = {"zero": 0, "one": 1, "two": 2, "three": 3, "four": 4,
+        "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
+        "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13,
+        "fourteen": 14, "fifteen": 15, "sixteen": 16,
+        "seventeen": 17, "eighteen": 18, "nineteen": 19}
+TENS = {"twenty": 20, "thirty": 30, "forty": 40, "fifty": 50,
+        "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90}
 
-class NaturalLanguageAI:
+def small_number(words):
+    if not words:
+        return None
+    if len(words) == 1:
+        return ONES.get(words[0], TENS.get(words[0]))
+    if len(words) == 2 and words[0] in TENS and words[1] in ONES:
+        return TENS[words[0]] + ONES[words[1]]
+    return None
 
-    def __init__(self):
-        self.file_type_aliases = {
-            "excel": "excel",
-            "spreadsheet": "excel",
-            "spreadsheets": "excel",
-            "workbook": "excel",
-            "workbooks": "excel",
-
-            "word": "word",
-            "document": "word",
-            "documents": "word",
-            "doc": "word",
-
-            "powerpoint": "powerpoint",
-            "presentation": "powerpoint",
-            "presentations": "powerpoint",
-
-            "pdf": "pdf",
-            "pdfs": "pdf",
-
-            "picture": "image",
-            "pictures": "image",
-            "photo": "image",
-            "photos": "image",
-            "image": "image",
-            "images": "image",
-
-            "video": "video",
-            "videos": "video",
-            "movie": "video",
-            "movies": "video",
-
-            "music": "audio",
-            "song": "audio",
-            "songs": "audio",
-            "audio": "audio",
-
-            "text": "text"
-        }
-
-        self.stopwords = {
-            "open", "find", "search", "locate", "show",
-            "get", "launch", "start",
-            "the", "a", "an", "my", "me",
-            "file", "files", "folder",
-            "called", "named", "containing",
-            "about", "for", "of", "that", "this",
-            "please", "computer", "could", "you",
-            "would", "like", "to", "look", "up",
-            "in", "with", "from"
-        }
-
-    def interpret(self, text):
-        """
-        Converts natural speech into structured instructions.
-
-        Example:
-        'open my latest Equinox spreadsheet'
-
-        Result:
-        {
-            'intent': 'open_file',
-            'keywords': 'equinox',
-            'file_type': 'excel',
-            'sort': 'newest'
-        }
-        """
-
-        text = text.lower().strip()
-
-        words = re.findall(r"[a-z0-9]+", text)
-
-        file_type = None
-
-        for word in words:
-            if word in self.file_type_aliases:
-                file_type = self.file_type_aliases[word]
-                break
-
-        newest_words = {
-            "latest", "newest", "recent", "last"
-        }
-
-        oldest_words = {
-            "oldest", "earliest"
-        }
-
-        sort = "best_match"
-
-        if any(word in newest_words for word in words):
-            sort = "newest"
-
-        elif any(word in oldest_words for word in words):
-            sort = "oldest"
-
-        excluded = (
-            self.stopwords
-            | set(self.file_type_aliases.keys())
-            | newest_words
-            | oldest_words
-        )
-
-        keywords = [
-            word for word in words
-            if word not in excluded
-        ]
-
-        return {
-            "intent": "open_file",
-            "keywords": " ".join(keywords),
-            "file_type": file_type,
-            "sort": sort
-        }
-
-
-ai = NaturalLanguageAI()
-
-
-# ============================================================
-# INTELLIGENT FILE SEARCH
-# ============================================================
-
-class IntelligentFileSearch:
-
-    def __init__(self, directories):
-        self.directories = directories
-
-    @staticmethod
-    def normalize(text):
-        text = text.lower()
-
-        text = re.sub(r"[_\-.]+", " ", text)
-
-        text = re.sub(r"\s+", " ", text)
-
-        return text.strip()
-
-    def calculate_score(self, keywords, filename):
-        """
-        Combines exact substring matching, token matching,
-        and fuzzy similarity.
-        """
-
-        keywords = self.normalize(keywords)
-        filename = self.normalize(filename)
-
-        if not keywords:
-            return 0.0
-
-        if keywords == filename:
-            return 1.0
-
-        if keywords in filename:
-            return 0.95
-
-        query_words = keywords.split()
-        filename_words = filename.split()
-
-        matched = 0
-
-        for word in query_words:
-            if word in filename_words:
-                matched += 1
-
-            elif any(word in name for name in filename_words):
-                matched += 0.8
-
-        token_score = matched / len(query_words)
-
-        fuzzy_score = difflib.SequenceMatcher(
-            None,
-            keywords,
-            filename
-        ).ratio()
-
-        score = (
-            token_score * 0.7
-            + fuzzy_score * 0.3
-        )
-
-        return min(score, 1.0)
-
-    def search(self, keywords, file_type=None, sort="best_match"):
-
-        if not keywords:
-            return []
-
-        extensions = None
-
-        if file_type:
-            extensions = FILE_TYPES.get(file_type)
-
-        results = []
-
-        seen_paths = set()
-
-        for base in self.directories:
-
-            if not os.path.isdir(base):
+def normalize_spoken_years(text):
+    # Handle "two thousand [and] twenty six" and "twenty twenty six".
+    tokens = text.lower().replace("-", " ").split()
+    output = []
+    i = 0
+    while i < len(tokens):
+        if tokens[i:i+2] == ["two", "thousand"]:
+            j = i + 2
+            if j < len(tokens) and tokens[j] == "and":
+                j += 1
+            best = None
+            for n in (2, 1):
+                val = small_number(tokens[j:j+n])
+                if val is not None and 0 <= val <= 99:
+                    best = (2000 + val, j+n)
+                    break
+            if best:
+                output.append(str(best[0]))
+                i = best[1]
                 continue
+        if tokens[i] == "twenty":
+            best = None
+            for n in (2, 1):
+                val = small_number(tokens[i+1:i+1+n])
+                if val is not None and 0 <= val <= 99:
+                    best = (2000 + val, i+1+n)
+                    break
+            if best:
+                output.append(str(best[0]))
+                i = best[1]
+                continue
+        output.append(tokens[i])
+        i += 1
+    return " ".join(output)
 
-            for root, dirs, files in os.walk(
-                base,
-                onerror=lambda e: print(f"Search warning: {e}")
-            ):
+# ---------------- OLLAMA INTERPRETER ----------------
+SYSTEM_PROMPT = """You interpret speech-recognition text for a Windows voice assistant.
+Return ONLY one JSON object with these keys:
+intent: one of open_file, open_application, unknown
+keywords: string (filename search terms or application name)
+file_type: null or one of excel, word, powerpoint, pdf, image, video, audio, text
+sort: one of best_match, newest, oldest
+Rules:
+- Convert spoken years and numbers to digits: two thousand twenty six -> 2026;
+  twenty twenty six -> 2026; twenty twenty five -> 2025.
+- Preserve meaningful filename words. Do not invent filenames or paths.
+- "open excel" means open_application; "equinox in excel" means open_file.
+- "open the file two thousand twenty six" means open_file with keywords "2026".
+- "latest" or "newest" means sort newest.
+- Do not execute anything. Never output code or commentary.
+Examples:
+"open the file two thousand twenty six" -> {"intent":"open_file","keywords":"2026","file_type":null,"sort":"best_match"}
+"open equinox electricity twenty twenty six in excel" -> {"intent":"open_file","keywords":"equinox electricity 2026","file_type":"excel","sort":"best_match"}
+"open excel" -> {"intent":"open_application","keywords":"excel","file_type":null,"sort":"best_match"}
+"find the newest tax return pdf" -> {"intent":"open_file","keywords":"tax return","file_type":"pdf","sort":"newest"}
+"what time is it" -> {"intent":"unknown","keywords":"","file_type":null,"sort":"best_match"}
+"""
 
-                # Avoid inaccessible Windows junctions
-                dirs[:] = [
-                    d for d in dirs
-                    if not os.path.islink(os.path.join(root, d))
-                ]
-
-                for filename in files:
-
-                    path = os.path.join(root, filename)
-
-                    normalized_path = os.path.normcase(
-                        os.path.abspath(path)
-                    )
-
-                    if normalized_path in seen_paths:
-                        continue
-
-                    seen_paths.add(normalized_path)
-
-                    name, ext = os.path.splitext(filename)
-
-                    if extensions and ext.lower() not in extensions:
-                        continue
-
-                    score = self.calculate_score(
-                        keywords,
-                        name
-                    )
-
-                    if score < MIN_FILE_SCORE:
-                        continue
-
-                    try:
-                        modified = os.path.getmtime(path)
-                    except OSError:
-                        modified = 0
-
-                    results.append({
-                        "path": path,
-                        "filename": filename,
-                        "score": score,
-                        "modified": modified
-                    })
-
-        if sort == "newest":
-            results.sort(
-                key=lambda x: (
-                    x["modified"],
-                    x["score"]
-                ),
-                reverse=True
-            )
-
-        elif sort == "oldest":
-            results.sort(
-                key=lambda x: (
-                    x["modified"],
-                    -x["score"]
-                )
-            )
-
-        else:
-            results.sort(
-                key=lambda x: (
-                    x["score"],
-                    x["modified"]
-                ),
-                reverse=True
-            )
-
-        return results[:MAX_RESULTS]
-
-
-file_search = IntelligentFileSearch(SEARCH_DIRS)
-
-
-# ============================================================
-# OPEN FILES
-# ============================================================
-
-def open_file(path):
-
+def interpret_with_ollama(text):
+    payload = {
+        "model": OLLAMA_MODEL,
+        "stream": False,
+        "format": "json",
+        "options": {"temperature": 0},
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": text}
+        ]
+    }
+    request = urllib.request.Request(
+        OLLAMA_URL, data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"}, method="POST"
+    )
     try:
-        if not os.path.isfile(path):
-            return "The selected file no longer exists."
-
-        os.startfile(path)
-
-        return f"Opening {os.path.basename(path)}"
-
-    except Exception as e:
-        return f"Could not open file: {e}"
-
-
-def handle_natural_file_open(text):
-
-    instruction = ai.interpret(text)
-
-    keywords = instruction["keywords"]
-    file_type = instruction["file_type"]
-    sort = instruction["sort"]
-
-    if not keywords:
+        with urllib.request.urlopen(request, timeout=OLLAMA_TIMEOUT) as response:
+            result = json.load(response)
+        obj = json.loads(result["message"]["content"])
+        if not isinstance(obj, dict):
+            raise ValueError("AI response was not an object")
+        intent = obj.get("intent")
+        keywords = obj.get("keywords")
+        file_type = obj.get("file_type")
+        sort = obj.get("sort")
+        if intent not in {"open_file", "open_application", "unknown"}:
+            raise ValueError("Invalid AI intent")
+        if not isinstance(keywords, str) or len(keywords) > 250:
+            raise ValueError("Invalid AI keywords")
+        if file_type not in FILE_TYPES and file_type is not None:
+            raise ValueError("Invalid AI file type")
+        if sort not in {"best_match", "newest", "oldest"}:
+            raise ValueError("Invalid AI sort")
+        obj = {"intent": intent, "keywords": keywords.strip(),
+               "file_type": file_type, "sort": sort}
+        print("Ollama interpretation:", obj)
+        return obj
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        print("Ollama unavailable/invalid response; using fallback:", exc)
         return None
 
-    results = file_search.search(
-        keywords,
-        file_type,
-        sort
-    )
+def interpret_fallback(text):
+    text = normalize_spoken_years(text)
+    words = re.findall(r"[a-z0-9]+", text)
+    file_type = next((ALIASES[w] for w in words if w in ALIASES), None)
+    sort = ("newest" if any(w in words for w in ("latest", "newest", "recent", "last"))
+            else "oldest" if any(w in words for w in ("oldest", "earliest"))
+            else "best_match")
+    keywords = " ".join(w for w in words if w not in STOPWORDS and w not in ALIASES)
+    if text in commands:
+        return {"intent": "open_application", "keywords": text.removeprefix("open "),
+                "file_type": None, "sort": "best_match"}
+    return {"intent": "open_file" if keywords else "unknown",
+            "keywords": keywords, "file_type": file_type, "sort": sort}
 
+# ---------------- FILE SEARCH ----------------
+def normalize_name(text):
+    return re.sub(r"\s+", " ", re.sub(r"[_\-.]+", " ", text.lower())).strip()
+
+def file_score(query, stem):
+    query, stem = normalize_name(query), normalize_name(stem)
+    if not query:
+        return 0.0
+    if query == stem:
+        return 1.0
+    if query in stem:
+        return 0.95
+    qwords = query.split()
+    fwords = stem.split()
+    matched = sum(1 if w in fwords else 0.8 if any(w in f for f in fwords) else 0
+                  for w in qwords)
+    return min(1.0, 0.7 * matched / len(qwords) +
+               0.3 * difflib.SequenceMatcher(None, query, stem).ratio())
+
+def find_files(keywords, file_type=None, sort="best_match"):
+
+    # Convert search keywords to lowercase
+    keywords = keywords.strip().lower()
+
+    if not keywords:
+        return []
+
+    extensions = FILE_TYPES.get(file_type.lower()) if file_type else None
+
+    matches = []
+    seen = set()
+
+    for base in SEARCH_DIRS:
+
+        if not os.path.isdir(base):
+            continue
+
+        for root, dirs, files in os.walk(
+            base,
+            onerror=lambda e: print("Search warning:", e)
+        ):
+
+            dirs[:] = [
+                d for d in dirs
+                if not os.path.islink(os.path.join(root, d))
+            ]
+
+            for filename in files:
+
+                # Convert filename to lowercase for comparison
+                filename_lower = filename.lower()
+
+                stem, ext = os.path.splitext(filename_lower)
+
+                if extensions is not None and ext not in extensions:
+                    continue
+
+                path = os.path.join(root, filename)
+
+                key = os.path.normcase(os.path.abspath(path))
+
+                if key in seen:
+                    continue
+
+                seen.add(key)
+
+                # Compare lowercase keywords against lowercase filename
+                score = file_score(keywords, stem)
+
+                if score < MIN_FILE_SCORE:
+                    continue
+
+                try:
+                    modified = os.path.getmtime(path)
+                except OSError:
+                    modified = 0
+
+                matches.append({
+                    "path": path,
+                    "name": filename,
+                    "score": score,
+                    "modified": modified
+                })
+
+    if sort == "newest":
+        matches.sort(
+            key=lambda m: (m["modified"], m["score"]),
+            reverse=True
+        )
+
+    elif sort == "oldest":
+        matches.sort(
+            key=lambda m: (m["modified"], -m["score"])
+        )
+
+    else:
+        matches.sort(
+            key=lambda m: (m["score"], m["modified"]),
+            reverse=True
+        )
+
+    return matches[:5]
+
+def open_matching_file(instruction):
+    keywords = instruction["keywords"]
+    if not keywords:
+        return "Please say a filename to search for."
+    results = find_files(keywords, instruction["file_type"], instruction["sort"])
     if not results:
-        return (
-            f"No matching {file_type or 'file'} "
-            f"found for '{keywords}'."
-        )
-
-    best = results[0]
-
-    print("\nSearch results:")
-
-    for index, result in enumerate(results, 1):
-        print(
-            f"{index}. {result['filename']} "
-            f"({result['score']:.2f})"
-        )
-
-    # If the top results have similar scores,
-    # avoid opening an arbitrary file.
-    if sort == "best_match" and len(results) > 1:
-
-        first = results[0]["score"]
-        second = results[1]["score"]
-
-        if abs(first - second) < 0.03:
-            names = ", ".join(
-                item["filename"]
-                for item in results[:3]
-            )
-
-            return (
-                "Multiple similar files found: "
-                + names
-                + ". Please use a more specific filename."
-            )
-
-    return open_file(best["path"])
-
-
-# ============================================================
-# EXISTING JSON COMMANDS
-# ============================================================
-
-def execute_json_command(command_name):
-
-    entry = commands.get(command_name)
-
-    if not isinstance(entry, dict):
-        return "Invalid command configuration."
-
-    action = entry.get("action")
-    target = entry.get("target")
-
-    if action != "run":
-        return "Command found but no action implemented."
-
-    if not target:
-        return "Command has no target."
-
+        return f"No matching {instruction['file_type'] or 'file'} found for '{keywords}'."
+    print("File matches:")
+    for item in results:
+        print(f"  {item['score']:.2f} {item['path']}")
+    if (instruction["sort"] == "best_match" and len(results) > 1 and
+            results[0]["score"] - results[1]["score"] < 0.03):
+        return ("Several files match: " + ", ".join(m["name"] for m in results[:3]) +
+                ". Please say a more specific filename.")
+    path = results[0]["path"]
     try:
-        target = os.path.expandvars(target)
+        os.startfile(path)
+        return f"Opening {os.path.basename(path)}"
+    except OSError as exc:
+        return f"Found the file, but could not open it: {exc}"
 
+# ---------------- JSON APPLICATION COMMANDS ----------------
+def execute_json_command(key):
+    entry = commands.get(key)
+    if not isinstance(entry, dict) or entry.get("action") != "run":
+        return "Command found but no supported action."
+    target = entry.get("target")
+    if not isinstance(target, str) or not target.strip():
+        return "Command has no valid target."
+    target = os.path.expandvars(target.strip())
+    try:
         if target.lower().startswith("ms-settings:"):
             os.startfile(target)
-
-        elif target.lower().endswith(".lnk"):
+        elif target.strip('"').lower().endswith(".lnk"):
             os.startfile(target.strip('"'))
-
         else:
             subprocess.Popen(target, shell=True)
+        return f"Running {key}"
+    except OSError as exc:
+        return f"Could not run {key}: {exc}"
 
-        return f"Running {command_name}"
-
-    except Exception as e:
-        return f"Could not run {command_name}: {e}"
-
-
-# ============================================================
-# COMMAND ROUTER
-# ============================================================
+def resolve_app_command(keywords):
+    candidate = keywords.lower().strip()
+    if candidate in commands:
+        return candidate
+    key = "open " + candidate.removeprefix("open ")
+    if key in commands:
+        return key
+    # No arbitrary shell commands from AI. Only exact JSON keys are allowed.
+    return None
 
 def handle_command(text):
-
-    cmd = text.lower().strip()
-
+    cmd = re.sub(r"^computer[\s,]*", "", text.lower().strip()).strip()
     if not cmd:
         return "No command detected."
-
-    # Remove wake word if it appears in command
-    cmd = re.sub(
-        r"^computer[\s,]*",
-        "",
-        cmd
-    ).strip()
-
-    # 1. Exact JSON commands always have priority
+    print("Recognized speech:", cmd)
+    # Preserve exact existing application commands, without waiting for Ollama.
     if cmd in commands:
         return execute_json_command(cmd)
+    instruction = interpret_with_ollama(cmd)
+    if instruction is None:
+        instruction = interpret_fallback(cmd)
+    # Even if AI mistakes an application launch as a file request, do not
+    # execute arbitrary targets; only allow configured commands.
+    if instruction["intent"] == "open_application":
+        key = resolve_app_command(instruction["keywords"])
+        if key:
+            return execute_json_command(key)
+        return f"Application '{instruction['keywords']}' is not in commands.json."
+    if instruction["intent"] == "open_file":
+        return open_matching_file(instruction)
+    # Fuzzy application matching only for obvious application launch phrases.
+    if cmd.startswith(("open ", "launch ", "start ")):
+        match = difflib.get_close_matches(cmd, list(commands), n=1, cutoff=0.85)
+        if match:
+            return execute_json_command(match[0])
+    return f"I heard '{cmd}', but could not interpret it."
 
-    # 2. File requests with a type or subject
-    # must be handled before fuzzy application commands.
-    instruction = ai.interpret(cmd)
-
-    if instruction["keywords"]:
-        return handle_natural_file_open(cmd)
-
-    # 3. Fuzzy matching for existing commands
-    keys = list(commands.keys())
-
-    matches = difflib.get_close_matches(
-        cmd,
-        keys,
-        n=1,
-        cutoff=0.75
-    )
-
-    if matches:
-        return execute_json_command(matches[0])
-
-    return (
-        f"I heard '{cmd}', "
-        "but I don't know that command."
-    )
-
-
-# ============================================================
-# WAKE WORD DETECTION
-# ============================================================
-
-def is_wakeword(text):
-
-    text = text.lower().strip()
-
-    if re.search(r"\bcomputer\b", text):
-        return True
-
-    candidates = [
-        "hey computer",
-        "hay compter",
-        "hey commuter",
-        "hey comp you ter"
-    ]
-
-    return bool(
-        difflib.get_close_matches(
-            text,
-            candidates,
-            cutoff=0.70
-        )
-    )
-
-
-# ============================================================
-# UI SIGNALS
-# ============================================================
-
+# ---------------- UI ----------------
 class UiSignals(QObject):
     status = pyqtSignal(str)
 
-
-# ============================================================
-# SPEECH RECOGNITION
-# ============================================================
-
-def recognize_audio(audio_bytes):
-
-    audio_bytes = process_audio(audio_bytes)
-
-    recognizer = KaldiRecognizer(
-        vosk_model,
-        SAMPLE_RATE
-    )
-
-    recognizer.AcceptWaveform(audio_bytes)
-
-    result = json.loads(
-        recognizer.FinalResult()
-    )
-
-    return result.get("text", "").strip().lower()
-
-
-# ============================================================
-# MAIN WAKE-WORD LISTENER
-# ============================================================
-
 class KWSStream(threading.Thread):
-
     def __init__(self, signals):
         super().__init__(daemon=True)
-
         self.signals = signals
-        self.running = True
+        self.running = threading.Event()
+        self.running.set()
+        self.talk_requested = threading.Event()
 
-    def run(self):
-
-        try:
-            recognizer = KaldiRecognizer(
-                vosk_model,
-                SAMPLE_RATE
-            )
-
-            with sd.RawInputStream(
-                samplerate=SAMPLE_RATE,
-                blocksize=BLOCKSIZE,
-                dtype="int16",
-                channels=1
-            ) as stream:
-
-                while self.running:
-
-                    raw = stream.read(BLOCKSIZE)[0]
-
-                    data = process_audio(bytes(raw))
-
-                    if not recognizer.AcceptWaveform(data):
-                        continue
-
-                    result = json.loads(
-                        recognizer.Result()
-                    )
-
-                    text = result.get(
-                        "text", ""
-                    ).strip().lower()
-
-                    if not text:
-                        continue
-
-                    if is_wakeword(text):
-
-                        winsound.Beep(1200, 120)
-
-                        self.signals.status.emit(
-                            "Computer detected. Listening..."
-                        )
-
-                        self.listen_for_command(stream)
-
-                        self.signals.status.emit(
-                            "Sleeping... Say 'hey computer'."
-                        )
-
-                        recognizer = KaldiRecognizer(
-                            vosk_model,
-                            SAMPLE_RATE
-                        )
-
-        except Exception as e:
-            self.signals.status.emit(
-                f"Microphone error: {e}"
-            )
-
-    def listen_for_command(self, stream):
-
-        total_samples = int(
-            COMMAND_DURATION * SAMPLE_RATE
-        )
-
-        samples = 0
-        chunks = []
-
-        while samples < total_samples and self.running:
-
-            raw = stream.read(BLOCKSIZE)[0]
-
-            chunks.append(bytes(raw))
-
-            samples += BLOCKSIZE
-
-        if not chunks:
-            return
-
-        text = recognize_audio(
-            b"".join(chunks)
-        )
-
-        print(f"Recognized: {text}")
-
-        if not text:
-            self.signals.status.emit(
-                "I didn't catch that."
-            )
-            return
-
-        response = handle_command(text)
-
-        self.signals.status.emit(response)
+    def request_talk(self):
+        self.talk_requested.set()
 
     def stop(self):
-        self.running = False
+        self.running.clear()
 
-
-# ============================================================
-# TALK BUTTON LISTENER
-# ============================================================
-
-class OneShotListener(threading.Thread):
-
-    def __init__(self, signals):
-        super().__init__(daemon=True)
-        self.signals = signals
+    def capture(self, stream, seconds):
+        chunks = []
+        count = int(seconds * SAMPLE_RATE / BLOCKSIZE)
+        for _ in range(count):
+            if not self.running.is_set():
+                break
+            raw, _overflow = stream.read(BLOCKSIZE)
+            chunks.append(bytes(raw))
+        return b"".join(chunks)
 
     def run(self):
-
         try:
-            self.signals.status.emit(
-                "Listening..."
-            )
+            recognizer = KaldiRecognizer(vosk_model, SAMPLE_RATE)
+            recognizer.SetWords(True)
+            with sd.RawInputStream(samplerate=SAMPLE_RATE, blocksize=BLOCKSIZE,
+                                   dtype="int16", channels=1) as stream:
+                self.signals.status.emit("Sleeping... Say 'computer', or press Talk.")
+                while self.running.is_set():
+                    if self.talk_requested.is_set():
+                        self.talk_requested.clear()
+                        self.signals.status.emit("Listening...")
+                        audio = self.capture(stream, TALK_SECONDS)
+                        self.process_command_audio(audio)
+                        recognizer = KaldiRecognizer(vosk_model, SAMPLE_RATE)
+                        self.signals.status.emit("Sleeping... Say 'computer', or press Talk.")
+                        continue
+                    raw, _overflow = stream.read(BLOCKSIZE)
+                    if not recognizer.AcceptWaveform(process_audio(bytes(raw))):
+                        continue
+                    text = json.loads(recognizer.Result()).get("text", "").strip().lower()
+                    if not text:
+                        continue
+                    # Wake word must be present as a word, not a substring.
+                    if re.search(r"\bcomputer\b", text) or text in ("compter", "commuter"):
+                        winsound.Beep(1200, 120)
+                        # Handle speech in the same utterance when Vosk captures it.
+                        remainder = re.sub(r"^.*?\bcomputer\b", "", text).strip()
+                        if remainder:
+                            self.process_text(remainder)
+                        else:
+                            self.signals.status.emit("Computer detected. Listening...")
+                            audio = self.capture(stream, COMMAND_SECONDS)
+                            self.process_command_audio(audio)
+                        recognizer = KaldiRecognizer(vosk_model, SAMPLE_RATE)
+                        self.signals.status.emit("Sleeping... Say 'computer', or press Talk.")
+        except Exception as exc:
+            self.signals.status.emit(f"Microphone/listener error: {exc}")
+            print("Listener error:", exc)
 
-            audio = sd.rec(
-                int(TALK_DURATION * SAMPLE_RATE),
-                samplerate=SAMPLE_RATE,
-                channels=1,
-                dtype="float32"
-            )
+    def process_command_audio(self, audio):
+        if not audio:
+            return
+        text = recognize_audio(audio)
+        if not text:
+            self.signals.status.emit("I didn't catch that.")
+            return
+        self.process_text(text)
 
-            sd.wait()
-
-            data = audio.flatten()
-
-            data = np.nan_to_num(data)
-
-            data = np.clip(
-                data,
-                -1.0,
-                1.0
-            )
-
-            audio_bytes = (
-                data * 32767
-            ).astype(np.int16).tobytes()
-
-            text = recognize_audio(audio_bytes)
-
-            print(f"Recognized: {text}")
-
-            if not text:
-                self.signals.status.emit(
-                    "I didn't catch that."
-                )
-                return
-
+    def process_text(self, text):
+        self.signals.status.emit(f"Processing: {text}")
+        try:
             response = handle_command(text)
-
-            self.signals.status.emit(response)
-
-        except Exception as e:
-            self.signals.status.emit(
-                f"Talk error: {e}"
-            )
-
-
-# ============================================================
-# MAIN WINDOW
-# ============================================================
+        except Exception as exc:
+            response = f"Command error: {exc}"
+            print(response)
+        self.signals.status.emit(response)
+        print(response)
+        # Give the user a moment to read the result before idle status.
+        time.sleep(2)
 
 class VoiceWindow(QWidget):
-
     def __init__(self):
         super().__init__()
-
-        self.setWindowTitle(
-            "COMPUTER AI Voice Assistant"
-        )
-
+        self.setWindowTitle("COMPUTER AI Voice Assistant")
         self.setFixedSize(460, 240)
-
         layout = QVBoxLayout()
-
-        layout.setAlignment(
-            Qt.AlignmentFlag.AlignCenter
-        )
-
-        self.label = QLabel(
-            "Say 'hey computer' then your command.\n"
-            "Example: Equinox in Excel"
-        )
-
-        self.label.setAlignment(
-            Qt.AlignmentFlag.AlignCenter
-        )
-
+        layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.label = QLabel("Say 'computer' then your command.\nExample: Equinox in Excel")
+        self.label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.label.setWordWrap(True)
-
         self.button = QPushButton("Talk")
-
         layout.addWidget(self.label)
         layout.addWidget(self.button)
-
         self.setLayout(layout)
-
         self.signals = UiSignals()
-
-        self.signals.status.connect(
-            self.update_status
-        )
-
-        self.kws = KWSStream(
-            self.signals
-        )
-
+        self.signals.status.connect(self.label.setText)
+        self.kws = KWSStream(self.signals)
+        self.button.clicked.connect(self.kws.request_talk)
         self.kws.start()
 
-        self.listeners = []
-
-        self.button.clicked.connect(
-            self.on_button_clicked
-        )
-
-    def update_status(self, msg):
-        self.label.setText(msg)
-
-    def on_button_clicked(self):
-
-        self.listeners = [
-            listener
-            for listener in self.listeners
-            if listener.is_alive()
-        ]
-
-        listener = OneShotListener(
-            self.signals
-        )
-
-        self.listeners.append(listener)
-
-        listener.start()
-
     def closeEvent(self, event):
-
         self.kws.stop()
-
         event.accept()
 
-
-# ============================================================
-# MAIN
-# ============================================================
-
 def main():
-
     app = QApplication(sys.argv)
-
-    win = VoiceWindow()
-
-    win.show()
-
+    window = VoiceWindow()
+    window.show()
     sys.exit(app.exec())
-
 
 if __name__ == "__main__":
     main()
